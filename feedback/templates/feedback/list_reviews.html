@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Reviews for {{ recipe.title }}</title>
+</head>
+<body>
+    <h1>Reviews for {{ recipe.title }}</h1>
+    <ul>
+        {% for review in reviews %}
+            <li>
+                <strong>{{ review.user.username }}:</strong>
+                <p>Rating: {{ review.rating }}</p>
+                <p>{{ review.comment }}</p>
+                <p>Reviewed on: {{ review.created_at }}</p>
+            </li>
+        {% empty %}
+            <li>No reviews yet.</li>
+        {% endfor %}
+    </ul>
+    <a href="{% url 'feedback:add_review' recipe.id %}">Add a Review</a>
+    <a href="{% url 'recipes:recipe_detail' recipe.id %}">Back to Recipe</a>
+</body>
+</html>

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Favorite Recipes</title>
+</head>
+<body>
+    <h1>Your Favorite Recipes</h1>
+    
+    {% for recipe in page_obj %}
+        <div class="recipe">
+            <h2><a href="{% url 'recipes:recipe_detail' recipe.id %}">{{ recipe.title }}</a></h2>
+            <img src="{{ recipe.image }}" alt="{{ recipe.title }}">
+            <p>{{ recipe.summary }}</p>
+            <p><strong>Servings:</strong> {{ recipe.servings }}</p>
+            <p><strong>Ready in:</strong> {{ recipe.ready_in_minutes }} minutes</p>
+        </div>
+    {% empty %}
+        <p>You have no favorite recipes.</p>
+    {% endfor %}
+    
+    <!-- Pagination controls -->
+    <div class="pagination">
+        {% if page_obj.has_previous %}
+            <a href="?page=1">First</a>
+            <a href="?page={{ page_obj.previous_page_number }}">Previous</a>
+        {% endif %}
+
+        <span>Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+
+        {% if page_obj.has_next %}
+            <a href="?page={{ page_obj.next_page_number }}">Next</a>
+            <a href="?page={{ page_obj.paginator.num_pages }}">Last</a>
+        {% endif %}
+    </div>
+</body>
+</html>
