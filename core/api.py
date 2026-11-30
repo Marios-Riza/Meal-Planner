@@ -1,4 +1,6 @@
 import requests
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from core.models import Recipe, Ingredient
 
 # Define keywords associated with common intolerances
@@ -18,7 +20,9 @@ INTOLERANCE_KEYWORDS = {
 }
 
 def fetch_and_store_multiple_recipes(number_of_recipes=5):
-    api_key = 'c4485268a04a4d7698a24912e0543494'
+    api_key = settings.SPOONACULAR_API_KEY
+    if not api_key:
+        raise ImproperlyConfigured('Set the SPOONACULAR_API_KEY environment variable before importing recipes.')
     random_recipe_url = f'https://api.spoonacular.com/recipes/random?apiKey={api_key}&number={number_of_recipes}'  # Fetch multiple recipes
 
     try:
@@ -73,7 +77,7 @@ def fetch_and_store_multiple_recipes(number_of_recipes=5):
             create_ingredients(detailed_data.get('extendedIngredients', []), recipe)
 
     except requests.exceptions.RequestException as e:
-        print(f"Error fetching recipes: {e}")
+        print("Error fetching recipes from Spoonacular; check your credentials, quota and network.")
     except Exception as e:
         print(f"An error occurred: {e}")
 
