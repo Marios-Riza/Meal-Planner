@@ -1,129 +1,183 @@
-from django.test import TestCase
+from datetime import timedelta
+import numpy as np
+import pandas as pd
 from django.contrib.auth.models import User
+from django.test import TestCase
 from core.models import Recipe, RecipeInteraction
 from feedback.models import Review
-from profiles.models import UserProfile
-import pandas as pd
-from sklearn.decomposition import TruncatedSVD
-from sklearn.preprocessing import StandardScaler
-from .recommender_engine import get_svd_recommendations, get_hybrid_recommendations
-from datetime import timedelta
+from .recommender_engine import calculate_bmi, calculate_calories_from_bmi, create_interaction_matrix, get_content_based_recommendations, get_hybrid_recommendations, get_svd_recommendations, _predict_collaborative
 
-
-class RecommendationTestCase(TestCase):
+class RecommendationTests(TestCase):
     def setUp(self):
-        # Create test users
-        self.user1 = User.objects.create_user(username='user1', password='password')
-        self.user2 = User.objects.create_user(username='user2', password='password')
+        self.user = User.objects.create_user(username="synthetic", password="test-pass-123")
+        self.profile = self.user.profile
+        self.profile.dietary_preferences = ["vegan"]
+        self.profile.save()
 
-        # Create test recipes
-        self.recipe1 = Recipe.objects.create(title='Recipe A')
-        self.recipe2 = Recipe.objects.create(title='Recipe B')
-        self.recipe3 = Recipe.objects.create(title='Recipe C')
-        self.recipe4 = Recipe.objects.create(title='Recipe D')
-        self.recipe5 = Recipe.objects.create(title='Recipe E')
+    def recipe(self, title, **kwargs):
+        return Recipe.objects.create(title=title, **kwargs)
 
-        # Create user profiles and link them to recipes using `liked_recipes`
-        self.profile1, created = UserProfile.objects.get_or_create(user=self.user1)
-        self.profile2, created = UserProfile.objects.get_or_create(user=self.user2)
+    def test_empty_database_and_new_user(self):
+        matrix = create_interaction_matrix()
+        self.assertEqual(matrix.shape, (0, 0))
+        self.assertEqual(get_hybrid_recommendations(self.profile, self.user.pk, matrix), [])
 
-        self.profile1.liked_recipes.add(self.recipe3, self.recipe5)
-        self.profile2.liked_recipes.add(self.recipe3, self.recipe4)
+    def test_cold_start_preserves_ranking_without_requiring_images(self):
+        best = self.recipe("Balanced vegetables", dietary_preferences=["vegan"], summary="whole grains vegetables")
+        for i in range(10):
+            self.recipe(f"Chocolate cake {i}")
+        matrix = create_interaction_matrix()
+        self.assertEqual(matrix.shape, (0, 11))
+        for _ in range(3):
+            results = get_hybrid_recommendations(self.profile, self.user.pk, matrix)
+            self.assertEqual(len(results), 5)
+            self.assertEqual(results[0], best)
 
-        # Add interactions to the RecipeInteraction model
-        RecipeInteraction.objects.create(user=self.user1, recipe=self.recipe3, view_count=3, time_spent=timedelta(minutes=25))
-        RecipeInteraction.objects.create(user=self.user2, recipe=self.recipe3, view_count=5, time_spent=timedelta(minutes=30))
-        RecipeInteraction.objects.create(user=self.user2, recipe=self.recipe4, view_count=4, time_spent=timedelta(minutes=20))
-        RecipeInteraction.objects.create(user=self.user2, recipe=self.recipe5, view_count=3, time_spent=timedelta(minutes=15))
+    def test_review_only_and_dislike_only(self):
+        r1 = self.recipe("Positive")
+        r2 = self.recipe("Negative")
+        Review.objects.create(user=self.user, recipe=r1, rating=5)
+        self.profile.disliked_recipes.add(r2)
+        matrix = create_interaction_matrix()
+        self.assertEqual(matrix.loc[self.user.pk, r1.pk], 2)
+        self.assertEqual(matrix.loc[self.user.pk, r2.pk], -3)
 
-        # Add reviews for testing with ratings
-        Review.objects.create(user=self.user1, recipe=self.recipe3, rating=5)
-        Review.objects.create(user=self.user2, recipe=self.recipe3, rating=5)
-        Review.objects.create(user=self.user2, recipe=self.recipe4, rating=4)
+    def test_time_is_bounded_and_duplicate_interactions_are_aggregated(self):
+        recipe = self.recipe("One")
+        for duration in (30, 30):
+            RecipeInteraction.objects.create(user=self.user, recipe=recipe, view_count=1, time_spent=timedelta(seconds=duration))
+        self.assertAlmostEqual(create_interaction_matrix().loc[self.user.pk, recipe.pk], .5)
+        RecipeInteraction.objects.create(user=self.user, recipe=recipe, view_count=10000, time_spent=timedelta(days=100))
+        self.assertEqual(create_interaction_matrix().loc[self.user.pk, recipe.pk], 2)
 
-    def test_svd_recommendations(self):
-        # Create interaction data
-        interaction_data = pd.DataFrame(list(RecipeInteraction.objects.all().values('user_id', 'recipe_id', 'view_count', 'time_spent')))
-        interaction_data['view_count'] = interaction_data['view_count'].astype(int)
-        interaction_data['time_spent'] = interaction_data['time_spent'].apply(lambda x: x.total_seconds() / 60)  # Convert timedelta to minutes
+    def test_filters_disliked_and_normalizes_intolerance_labels(self):
+        safe = self.recipe("Plain vegetables")
+        disliked = self.recipe("Vegan tofu")
+        self.recipe("Vegan peanut", intolerances=[" TREE-NUT ", "Peanut"])
+        self.profile.disliked_recipes.add(disliked)
+        self.profile.intolerances = ["tree_nut"]
+        self.profile.save()
+        results = get_hybrid_recommendations(self.profile, self.user.pk, create_interaction_matrix())
+        self.assertEqual(results, [safe])
+        self.assertEqual(get_content_based_recommendations(self.profile)[0], [safe])
 
-        # Add review data
-        review_data = pd.DataFrame(list(Review.objects.all().values('user_id', 'recipe_id', 'rating')))
-        review_data['rating'] = review_data['rating'].astype(int)
+    def test_sparse_matrix_falls_back_to_content(self):
+        r1 = self.recipe("Balanced vegetables")
+        r2 = self.recipe("Chocolate")
+        matrix = pd.DataFrame([[2., 0.]], index=[self.user.pk], columns=[r1.pk, r2.pk])
+        self.assertIsNone(_predict_collaborative(self.user.pk, matrix, 1))
+        self.assertEqual(get_hybrid_recommendations(self.profile, self.user.pk, matrix), [r2, r1])
 
-        # Merge interaction and review data
-        data = pd.merge(interaction_data, review_data, on=['user_id', 'recipe_id'], how='outer').fillna(0)
+    def test_collaborative_path_is_deterministic(self):
+        other = User.objects.create_user(username="synthetic-other")
+        recipes = [self.recipe(f"Recipe {i}") for i in range(7)]
+        matrix = pd.DataFrame([[2,2,2,2,2,0,0],[2,2,2,0,2,3,0]], index=[self.user.pk, other.pk], columns=[r.pk for r in recipes])
+        predicted = _predict_collaborative(self.user.pk, matrix, 5)
+        self.assertIsNotNone(predicted)
+        self.assertTrue(np.isfinite(predicted).all())
+        self.assertEqual(get_hybrid_recommendations(self.profile,self.user.pk,matrix),get_hybrid_recommendations(self.profile,self.user.pk,matrix))
 
-        # Add liked recipes to the DataFrame
-        liked_recipes = []
-        for profile in UserProfile.objects.all():
-            for recipe in profile.liked_recipes.all():
-                liked_recipes.append({'user_id': profile.user_id, 'recipe_id': recipe.id, 'liked': 1})
-        liked_data = pd.DataFrame(liked_recipes)
-        data = pd.merge(data, liked_data, on=['user_id', 'recipe_id'], how='outer').fillna(0)
+    def test_svd_returns_unseen_objects_in_score_order(self):
+        recipes = [self.recipe(f"Recipe {i}") for i in range(3)]
+        matrix = pd.DataFrame([[1,0,0]], index=[self.user.pk], columns=[r.pk for r in recipes])
+        self.assertEqual(get_svd_recommendations(self.user.pk,np.array([[1.]]),np.array([[3.],[1.],[2.]]),matrix), [recipes[2],recipes[1]])
 
-        # Define a combined interaction score
-        data['interaction_score'] = (
-            data['view_count'] * 0.4 +        # Weight for view count
-            data['time_spent'] * 0.3 +       # Weight for time spent
-            data['rating'] * 0.2 +           # Weight for rating
-            data['liked'] * 0.1         # Weight for likes
-        )
+    def test_missing_bmi_has_no_fake_value(self):
+        self.assertIsNone(calculate_bmi(self.profile))
+        self.profile.height = -5
+        self.profile.weight = 80
+        self.assertIsNone(calculate_calories_from_bmi(self.profile, "maintenance"))
 
-        # Create the interaction matrix
-        interaction_matrix = data.pivot(index='user_id', columns='recipe_id', values='interaction_score').fillna(0)
+    def test_recommendations_view_for_new_user(self):
+        recipe = self.recipe("Balanced vegetables")
+        self.client.force_login(self.user)
+        response = self.client.get("/recommend/test-recommendations/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, recipe.title)
+        self.assertEqual(response.context["recommendations"], [recipe])
+        self.assertEqual(response.context["bmi"], "N/A")
 
-        # Normalize the interaction matrix
-        scaler = StandardScaler()
-        interaction_matrix_scaled = scaler.fit_transform(interaction_matrix.T).T
+    def test_content_learns_positive_feedback_and_novelty(self):
+        unrelated = self.recipe('Chocolate cake dessert')
+        similar = self.recipe('Tomato basil spaghetti', summary='Tomato basil garlic')
+        liked = self.recipe('Tomato basil pasta', summary='Tomato basil garlic')
+        self.profile.dietary_preferences = []
+        self.profile.save()
+        self.assertEqual(get_content_based_recommendations(self.profile)[0][0], unrelated)
+        self.profile.liked_recipes.add(liked)
+        self.assertEqual(get_hybrid_recommendations(self.profile, self.user.pk, create_interaction_matrix()),
+                         [similar, unrelated, liked])
 
-        # Apply SVD
-        n_features = interaction_matrix_scaled.shape[1]
-        svd = TruncatedSVD(n_components=min(10, n_features))
-        user_latent_matrix = svd.fit_transform(interaction_matrix_scaled)
-        item_latent_matrix = svd.components_.T
+    def test_positive_review_teaches_taste_but_views_do_not(self):
+        unrelated = self.recipe('Chocolate cake dessert')
+        similar = self.recipe('Tomato basil spaghetti', summary='Tomato basil garlic')
+        viewed = self.recipe('Tomato basil pasta', summary='Tomato basil garlic')
+        self.profile.dietary_preferences = []
+        self.profile.save()
+        RecipeInteraction.objects.create(user=self.user, recipe=viewed, view_count=100)
+        self.assertEqual(get_hybrid_recommendations(self.profile, self.user.pk, create_interaction_matrix())[0], unrelated)
+        Review.objects.create(user=self.user, recipe=viewed, rating=5)
+        self.assertEqual(get_hybrid_recommendations(self.profile, self.user.pk, create_interaction_matrix())[0], similar)
 
-        # Get recommendations for user1
-        svd_recommendations = get_svd_recommendations(self.user1.id, user_latent_matrix, item_latent_matrix, interaction_matrix)
+    def test_dislike_overrides_positive_signals(self):
+        from .recommender_engine import create_feedback_matrix
+        disliked = self.recipe('Tomato basil pasta')
+        similar = self.recipe('Tomato basil spaghetti')
+        unrelated = self.recipe('Chocolate cake dessert')
+        self.profile.liked_recipes.add(disliked)
+        self.profile.disliked_recipes.add(disliked)
+        Review.objects.create(user=self.user, recipe=disliked, rating=5)
+        RecipeInteraction.objects.create(user=self.user, recipe=disliked, view_count=100, time_spent=timedelta(days=1))
+        self.assertLess(create_feedback_matrix().loc[self.user.pk, disliked.pk], 0)
+        self.assertLess(create_interaction_matrix().loc[self.user.pk, disliked.pk], 0)
+        self.assertCountEqual(get_hybrid_recommendations(self.profile, self.user.pk, create_interaction_matrix()), [similar, unrelated])
 
-        # Assertions to ensure the recommendations are valid
-        self.assertIsInstance(svd_recommendations, pd.Series)
-        self.assertTrue(len(svd_recommendations) > 0, "Recommendations should not be empty")
-        self.assertIn(self.recipe2.title, svd_recommendations.index, "Recipe B should be recommended for User 1")
-        self.assertIn(self.recipe3.title, svd_recommendations.index, "Recipe C should be recommended for User 1")
+    def test_neutral_review_seen_but_safe_fallback_and_exclusions(self):
+        seen = self.recipe('Vegan balanced vegetables', dietary_preferences=['vegan'])
+        unseen = self.recipe('Cake')
+        blocked = self.recipe('Vegan peanut', dietary_preferences=['vegan'], intolerances=['peanut'])
+        disliked = self.recipe('Vegan food')
+        Review.objects.create(user=self.user, recipe=seen, rating=3)
+        self.profile.disliked_recipes.add(disliked)
+        self.profile.intolerances = ['peanut']
+        self.profile.save()
+        self.assertEqual(get_hybrid_recommendations(self.profile, self.user.pk, create_interaction_matrix()), [unseen, seen])
+        unseen.delete(); seen.delete()
+        self.assertEqual(get_hybrid_recommendations(self.profile, self.user.pk, create_interaction_matrix()), [])
 
-    def test_hybrid_recommendations(self):
-        # Get hybrid recommendations for user1
-        hybrid_recommendations = get_hybrid_recommendations(self.profile1, self.user1.id, self.create_interaction_matrix())
+    def test_novelty_prefers_five_unseen_before_any_seen(self):
+        liked = self.recipe('Vegan vegetables', dietary_preferences=['vegan'])
+        self.profile.liked_recipes.add(liked)
+        unseen = [self.recipe(f'Unseen food {i}') for i in range(5)]
+        self.assertEqual(get_hybrid_recommendations(self.profile, self.user.pk, create_interaction_matrix()), unseen)
 
-        # Assertions to check hybrid recommendations
-        self.assertTrue(len(hybrid_recommendations) > 0, "Hybrid recommendations should not be empty")
-        self.assertIn(self.recipe2.title, hybrid_recommendations, "Recipe B should be recommended for User 1 in hybrid method")
-        self.assertIn(self.recipe3.title, hybrid_recommendations, "Recipe C should be recommended for User 1 in hybrid method")
 
-    def create_interaction_matrix(self):
-        interaction_data = pd.DataFrame(list(RecipeInteraction.objects.all().values('user_id', 'recipe_id', 'view_count', 'time_spent')))
-        interaction_data['view_count'] = interaction_data['view_count'].astype(int)
-        interaction_data['time_spent'] = interaction_data['time_spent'].apply(lambda x: x.total_seconds() / 60)
+from django.test import SimpleTestCase
+from .evaluation import evaluate_synthetic, synthetic_fixture, METHODS
 
-        review_data = pd.DataFrame(list(Review.objects.all().values('user_id', 'recipe_id', 'rating')))
-        review_data['rating'] = review_data['rating'].astype(int)
 
-        data = pd.merge(interaction_data, review_data, on=['user_id', 'recipe_id'], how='outer').fillna(0)
+class SyntheticEvaluationTests(SimpleTestCase):
+    def test_holdout_not_in_own_feedback_interactions_or_seen(self):
+        recipes, profiles, matrix, explicit, seen, disliked, holdout = synthetic_fixture()
+        for user, target in holdout.items():
+            self.assertEqual(matrix.loc[user, target], 0)
+            self.assertEqual(explicit.loc[user, target], 0)
+            self.assertNotIn(target, seen[user])
+            self.assertNotIn(target, disliked[user])
+            self.assertIn(target, [r.pk for r in recipes])
 
-        liked_recipes = []
-        for profile in UserProfile.objects.all():
-            for recipe in profile.liked_recipes.all():
-                liked_recipes.append({'user_id': profile.user_id, 'recipe_id': recipe.id, 'liked': 1})
-        liked_data = pd.DataFrame(liked_recipes)
-        data = pd.merge(data, liked_data, on=['user_id', 'recipe_id'], how='outer').fillna(0)
-
-        data['interaction_score'] = (
-            data['view_count'] * 0.4 +
-            data['time_spent'] * 0.3 +
-            data['rating'] * 0.2 +
-            data['liked'] * 0.1
-        )
-
-        interaction_matrix = data.pivot(index='user_id', columns='recipe_id', values='interaction_score').fillna(0)
-        return interaction_matrix
+    def test_synthetic_comparison_reproducible_without_database(self):
+        result = evaluate_synthetic(3)
+        self.assertEqual(result, evaluate_synthetic(3))
+        self.assertEqual(set(result), set(METHODS))
+        _, _, _, _, seen, disliked, holdout = synthetic_fixture()
+        for metrics in result.values():
+            self.assertEqual(metrics['users'], len(holdout))
+            for key in ('precision_at_k', 'recall_at_k', 'hit_rate_at_k'):
+                self.assertGreaterEqual(metrics[key], 0)
+                self.assertLessEqual(metrics[key], 1)
+            self.assertAlmostEqual(metrics['precision_at_k'] * 3, metrics['recall_at_k'])
+            for case in metrics['cases']:
+                self.assertEqual(len(case['recommendations']), 3)
+                self.assertFalse(set(case['recommendations']) & seen[case['user']])
+                self.assertFalse(set(case['recommendations']) & disliked[case['user']])

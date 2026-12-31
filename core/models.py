@@ -6,6 +6,7 @@ from datetime import timedelta
 
 
 class Recipe(models.Model):
+    spoonacular_id = models.PositiveBigIntegerField(null=True, blank=True, unique=True)
     title = models.CharField(max_length=255)
     cuisine = models.CharField(max_length=100, blank=True, null=True) 
     image = models.URLField(max_length=200, blank=True, null=True)
@@ -71,4 +72,4 @@ class RecipeSearch(models.Model):
     
 
     def __str__(self):
-        return f"Search by {self.user.username} on {self.search_date}"
+        return f"Search by {self.user.username}: {self.title or '(all recipes)'}"

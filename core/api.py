@@ -1,9 +1,13 @@
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+import math
+
 import requests
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
+from django.db import DatabaseError, transaction
 from core.models import Recipe, Ingredient
 
-# Define keywords associated with common intolerances
 INTOLERANCE_KEYWORDS = {
     "Dairy": ["milk", "cheese", "butter", "cream", "yogurt"],
     "Egg": ["egg"],
@@ -19,100 +23,175 @@ INTOLERANCE_KEYWORDS = {
     "Wheat": ["wheat", "flour", "bread"]
 }
 
-def fetch_and_store_multiple_recipes(number_of_recipes=5):
-    api_key = settings.SPOONACULAR_API_KEY
-    if not api_key:
-        raise ImproperlyConfigured('Set the SPOONACULAR_API_KEY environment variable before importing recipes.')
-    random_recipe_url = f'https://api.spoonacular.com/recipes/random?apiKey={api_key}&number={number_of_recipes}'  # Fetch multiple recipes
+API_BASE = 'https://api.spoonacular.com/recipes'
+HTTP_TIMEOUT = (5, 20)
+NUTRIENTS = {'calories': 'Calories', 'protein': 'Protein', 'fat': 'Fat',
+             'carbs': 'Carbohydrates', 'fiber': 'Fiber', 'sodium': 'Sodium',
+             'cholesterol': 'Cholesterol'}
 
+
+class ImportFailure(Exception):
+    """Safe, non-sensitive failure message."""
+
+
+@dataclass
+class ImportResult:
+    created: int = 0
+    updated: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+
+def _get_json(path, key, params):
     try:
-        # Fetch random recipes
-        random_response = requests.get(random_recipe_url)
-        random_response.raise_for_status()
-        random_data = random_response.json()
+        response = requests.get(f'{API_BASE}/{path}', headers={'x-api-key': key},
+                                params=params, timeout=HTTP_TIMEOUT, allow_redirects=False)
+        if 300 <= response.status_code < 400:
+            raise ImportFailure("Unexpected redirect from Spoonacular.")
+        response.raise_for_status()
+    except requests.RequestException:
+        raise ImportFailure('Spoonacular request failed (check credentials, quota or network).') from None
+    try:
+        data = response.json()
+    except ValueError:
+        raise ImportFailure('Spoonacular returned invalid JSON.') from None
+    if not isinstance(data, dict):
+        raise ImportFailure('Spoonacular returned an invalid object.')
+    return data
 
-        for recipe_data in random_data['recipes']:
-            recipe_id = recipe_data['id']
 
-            cuisines = recipe_data.get('cuisines', [])
-            cuisine = cuisines[0] if cuisines else "Unknown" 
+def _integer(value, field, minimum=0, maximum=2147483647):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ImportFailure(f'Invalid {field}.')
+    return value
 
-            # Create Recipe instance with initial data
-            recipe = Recipe.objects.create(
-                title=recipe_data['title'],
-                image=recipe_data.get('image', None),
-                summary=recipe_data.get('summary', None),
-                instructions=recipe_data.get('instructions', None),
-                servings=recipe_data.get('servings', 1),
-                ready_in_minutes=recipe_data.get('readyInMinutes', 0),
-                dietary_preferences=recipe_data.get('diets', []),
-                dish_types=recipe_data.get('dishTypes', []),
-                cuisine=cuisine,
-                intolerances=[],  # Initialize as an empty list
-            )
 
-            # Fetch detailed recipe information for nutritional data
-            detailed_recipe_url = f'https://api.spoonacular.com/recipes/{recipe_id}/information?includeNutrition=true&apiKey={api_key}'
-            detailed_response = requests.get(detailed_recipe_url)
-            detailed_response.raise_for_status()
-            detailed_data = detailed_response.json()
+def _text(value, field, maxlength=None, optional=False):
+    if value is None and optional:
+        return None
+    if not isinstance(value, str) or (maxlength is not None and len(value) > maxlength):
+        raise ImportFailure(f'Invalid {field}.')
+    if not optional and not value.strip():
+        raise ImportFailure(f'Missing {field}.')
+    return value.strip()
 
-            # Update with nutritional data
-            recipe.calories = get_nutrient_value(detailed_data, 'Calories')
-            recipe.protein = get_nutrient_value(detailed_data, 'Protein')
-            recipe.fat = get_nutrient_value(detailed_data, 'Fat')
-            recipe.carbs = get_nutrient_value(detailed_data, 'Carbohydrates')
-            recipe.fiber = get_nutrient_value(detailed_data, 'Fiber')
-            recipe.sodium = get_nutrient_value(detailed_data, 'Sodium')
-            recipe.cholesterol = get_nutrient_value(detailed_data, 'Cholesterol')
 
-            # Determine intolerances based on ingredient names
-            intolerances_detected = check_for_intolerances(detailed_data.get('extendedIngredients', []))
-            recipe.intolerances = intolerances_detected  # Save detected intolerances
-            recipe.save()
+def _strings(value, field):
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ImportFailure(f'Invalid {field}.')
+    return list(dict.fromkeys(item.strip() for item in value))
 
-            print(f"Successfully saved recipe: {recipe.title} with intolerances: {recipe.intolerances}")
 
-            # Create Ingredient instances
-            create_ingredients(detailed_data.get('extendedIngredients', []), recipe)
+def _amount(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ImportFailure('Invalid ingredient amount.')
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite() or amount < 0 or amount > Decimal('99999999.99'):
+            raise InvalidOperation
+        return amount.quantize(Decimal('0.01'))
+    except InvalidOperation:
+        raise ImportFailure('Invalid ingredient amount.') from None
 
-    except requests.exceptions.RequestException as e:
-        print("Error fetching recipes from Spoonacular; check your credentials, quota and network.")
-    except Exception as e:
-        print(f"An error occurred: {e}")
 
-#Link ingredeient to recipe 
-def create_ingredients(ingredients_data, recipe):
-   # Create Ingredient instances for the given recipe
-    for ingredient in ingredients_data:
-        Ingredient.objects.create(
-            recipe=recipe,
-            name=ingredient['name'],
-            amount=ingredient['amount'],
-            unit=ingredient['unit']
-        )
-# retrieve nutrients
-def get_nutrient_value(recipe_data, nutrient_name):
-    #Retrieve the nutrient amount by name
-    nutrients = recipe_data.get('nutrition', {}).get('nutrients', [])
-    for nutrient in nutrients:
-        if nutrient.get('name', '').lower() == nutrient_name.lower():
-            return nutrient.get('amount')
-    return None  # Return None if the nutrient is not found
+def _nutrient(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ImportFailure('Invalid nutrient amount.')
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        raise ImportFailure('Invalid nutrient amount.') from None
+    if not math.isfinite(number) or number < 0:
+        raise ImportFailure('Invalid nutrient amount.')
+    return number
 
-#find intolerances based on ingredients
+
 def check_for_intolerances(ingredients):
-    #Check for common intolerance keywords in ingredients and return a list of detected intolerances
-    detected_intolerances = set()  # Use a set to avoid duplicates
-    for ingredient in ingredients:
-        ingredient_name = ingredient.get('name', '').lower()
-        for intolerance, keywords in INTOLERANCE_KEYWORDS.items():
-            if any(keyword in ingredient_name for keyword in keywords):
-                detected_intolerances.add(intolerance)
-    return list(detected_intolerances)  # Convert to list for JSON compatibility
+    # Approximate keyword matching only; not allergy-safety verification.
+    return sorted({label for ing in ingredients for label, keywords in INTOLERANCE_KEYWORDS.items()
+                   if any(keyword in ing['name'].lower() for keyword in keywords)})
 
 
+def _prepare_recipe(data, recipe_id):
+    if _integer(data.get('id'), 'detail ID', 1, 9223372036854775807) != recipe_id:
+        raise ImportFailure('Detail ID does not match the requested recipe.')
+    cuisines = _strings(data.get('cuisines', []), 'cuisines')
+    fields = dict(
+        title=_text(data.get('title'), 'title', 255),
+        cuisine=_text(cuisines[0] if cuisines else 'Unknown', 'cuisine', 100),
+        image=_text(data.get('image'), 'image', 200, optional=True),
+        summary=_text(data.get('summary'), 'summary', optional=True),
+        instructions=_text(data.get('instructions'), 'instructions', optional=True),
+        servings=_integer(data.get('servings'), 'servings', 1),
+        ready_in_minutes=_integer(data.get('readyInMinutes'), 'ready time'),
+        dietary_preferences=_strings(data.get('diets', []), 'diets'),
+        dish_types=_strings(data.get('dishTypes', []), 'dish types'),
+    )
+    raw_ingredients = data.get('extendedIngredients')
+    if not isinstance(raw_ingredients, list) or not raw_ingredients:
+        raise ImportFailure('Missing or invalid ingredients.')
+    ingredients = []
+    for ingredient in raw_ingredients:
+        if not isinstance(ingredient, dict):
+            raise ImportFailure('Invalid ingredient.')
+        ingredients.append(dict(name=_text(ingredient.get('name'), 'ingredient name', 255),
+                                amount=_amount(ingredient.get('amount')),
+                                unit=_text(ingredient.get('unit', ''), 'ingredient unit', 50, optional=True) or ''))
+    nutrition = data.get('nutrition')
+    if not isinstance(nutrition, dict) or not isinstance(nutrition.get('nutrients'), list):
+        raise ImportFailure('Missing or invalid nutrition.')
+    values = {}
+    for item in nutrition['nutrients']:
+        if not isinstance(item, dict) or not isinstance(item.get('name'), str):
+            raise ImportFailure('Invalid nutrient.')
+        name = item['name'].casefold()
+        if name in {n.casefold() for n in NUTRIENTS.values()}:
+            values[name] = _nutrient(item.get('amount'))
+    if 'calories' not in values:
+        raise ImportFailure('Missing calorie information.')
+    fields.update({field: values.get(name.casefold()) for field, name in NUTRIENTS.items()})
+    fields['intolerances'] = check_for_intolerances(ingredients)
+    return fields, ingredients
 
 
+def _save_recipe(recipe_id, fields, ingredients):
+    with transaction.atomic():
+        recipe, created = Recipe.objects.update_or_create(spoonacular_id=recipe_id, defaults=fields)
+        recipe.ingredients.all().delete()
+        Ingredient.objects.bulk_create([Ingredient(recipe=recipe, **ingredient) for ingredient in ingredients])
+    return created
 
 
+def fetch_and_store_multiple_recipes(number_of_recipes=5, report=None):
+    key = settings.SPOONACULAR_API_KEY
+    if not key:
+        raise ImproperlyConfigured('Set the SPOONACULAR_API_KEY environment variable before importing recipes.')
+    number_of_recipes = _integer(number_of_recipes, 'requested recipe count', 1, 100)
+    data = _get_json('random', key, {'number': number_of_recipes})
+    recipes = data.get('recipes')
+    if not isinstance(recipes, list):
+        raise ImportFailure('Missing or invalid recipe list.')
+    result = ImportResult()
+    seen = set()
+    for item in recipes:
+        recipe_id = None
+        try:
+            if not isinstance(item, dict):
+                raise ImportFailure('Invalid recipe entry.')
+            recipe_id = _integer(item.get('id'), 'recipe ID', 1, 9223372036854775807)
+            if recipe_id in seen:
+                result.skipped += 1
+                continue
+            seen.add(recipe_id)
+            detail = _get_json(f'{recipe_id}/information', key, {'includeNutrition': 'true'})
+            fields, ingredients = _prepare_recipe(detail, recipe_id)
+            if _save_recipe(recipe_id, fields, ingredients):
+                result.created += 1
+            else:
+                result.updated += 1
+        except (ImportFailure, DatabaseError) as exc:
+            result.failed += 1
+            if report:
+                message = str(exc) if isinstance(exc, ImportFailure) else 'Database write failed; recipe rolled back.'
+                report(f'Recipe {recipe_id if recipe_id is not None else "unknown"}: {message}')
+    return result

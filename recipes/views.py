@@ -4,13 +4,15 @@ from django.shortcuts import render, get_object_or_404, redirect
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 from .forms import RecipeSearchForm
-from django.db.models import Q
+from django.db.models import Q, F
 from feedback.models import Review
 from profiles.models import UserProfile
 from datetime import datetime, timedelta
 import json
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_protect
+from django.views.decorators.http import require_POST
+import math
 
 def home(request):
     # If user is authenticated, pass 'is_authenticated' to template
@@ -28,10 +30,10 @@ def recipe_list(request):
 
     if query:
         # Filter recipes based on the search query in the title
-        recipes = Recipe.objects.filter(title__icontains=query)
+        recipes = Recipe.objects.filter(title__icontains=query).order_by('pk')
     else:
         # If no search query, fetch all recipes
-        recipes = Recipe.objects.all()
+        recipes = Recipe.objects.order_by('pk')
 
     # Paginate the recipes (10 per page)
     paginator = Paginator(recipes, 10)
@@ -53,7 +55,8 @@ def get_similar_recipes(recipe_id):
 
     # Add recipes with overlapping dietary preferences (if any)
     if current_recipe.dietary_preferences:
-        similar_recipes |= Recipe.objects.filter(dietary_preferences__overlap=current_recipe.dietary_preferences).exclude(id=recipe_id)
+        matching_ids = [r.pk for r in Recipe.objects.exclude(pk=recipe_id).only("dietary_preferences") if set(r.dietary_preferences or []) & set(current_recipe.dietary_preferences)]
+        similar_recipes |= Recipe.objects.filter(pk__in=matching_ids)
 
     # Add recipes with matching ingredients 
     if current_recipe.ingredients.exists():
@@ -77,11 +80,11 @@ def recipe_detail(request, recipe_id):
     # Interaction tracking for authenticated users
     if request.user.is_authenticated:
         # Get or create an interaction record for the user and recipe
-        interaction, created = RecipeInteraction.objects.get_or_create(user=request.user, recipe=recipe)
+        interaction = RecipeInteraction.objects.filter(user=request.user, recipe=recipe).order_by("pk").first() or RecipeInteraction.objects.create(user=request.user, recipe=recipe)
         
         # Increment view count each time the page is loaded
-        interaction.view_count += 1
-        interaction.save()
+        RecipeInteraction.objects.filter(pk=interaction.pk).update(view_count=F("view_count") + 1)
+        interaction.refresh_from_db()
 
         # Start time tracking by saving the start time in the session
         request.session['start_time'] = datetime.now().isoformat()
@@ -96,39 +99,28 @@ def recipe_detail(request, recipe_id):
         'star_range': range(5),
     })
 
+@login_required
+@require_POST
 @csrf_protect
-@login_required
 def update_time_spent(request, recipe_id):
-    if request.method == 'POST':
-        # Load data from the request body
-        try:
-            data = json.loads(request.body)
-            time_spent = data.get('time_spent', 0)  # Default to 0 if not found
+    recipe = get_object_or_404(Recipe, pk=recipe_id)
+    try:
+        data = json.loads(request.body)
+        seconds = data.get("time_spent") if isinstance(data, dict) else None
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            raise ValueError
+        if not math.isfinite(seconds) or not 0 <= seconds <= 600:
+            raise ValueError
+    except (ValueError, TypeError, OverflowError):
+        return JsonResponse({"status": "error", "message": "Expected 0–600 seconds."}, status=400)
+    interaction = RecipeInteraction.objects.filter(user=request.user, recipe=recipe).order_by("pk").first() or RecipeInteraction.objects.create(user=request.user, recipe=recipe)
+    RecipeInteraction.objects.filter(pk=interaction.pk).update(time_spent=F("time_spent") + timedelta(seconds=seconds))
+    interaction.refresh_from_db()
+    return JsonResponse({"status": "success", "time_spent": str(interaction.time_spent)})
 
-            # Get or create the RecipeInteraction for the current user and recipe
-            interaction, created = RecipeInteraction.objects.get_or_create(
-                user=request.user, recipe_id=recipe_id
-            )
-
-            # Convert time_spent to a timedelta object (seconds)
-            time_spent_timedelta = timedelta(seconds=time_spent)
-
-            # Add the time spent to the existing time_spent
-            interaction.time_spent += time_spent_timedelta
-            interaction.save()
-
-            # Convert time_spent to a string that is easy to display
-            time_spent_str = str(interaction.time_spent)
-
-            return JsonResponse({'status': 'success', 'time_spent': time_spent_str})
-        except json.JSONDecodeError:
-            return JsonResponse({'status': 'error', 'message': 'Invalid JSON data'})
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)})
-
-    return JsonResponse({'status': 'error', 'message': 'Invalid request'})
 
 @login_required
+@require_POST
 def add_remove_favorite(request, recipe_id):
     recipe = get_object_or_404(Recipe, id=recipe_id)
 
@@ -146,7 +138,7 @@ def add_remove_favorite(request, recipe_id):
 @login_required
 def favorite_recipes(request):
     user_profile = request.user.profile  # Access the user's profile
-    favorite_recipes = user_profile.favorite_recipes.all()  # Get favorite recipes
+    favorite_recipes = user_profile.favorite_recipes.order_by("pk")  # Get favorite recipes
 
     # Paginate the recipes
     paginator = Paginator(favorite_recipes, 10)  # 10 recipes per page
@@ -160,13 +152,15 @@ def favorite_recipes(request):
 @login_required(login_url='/api/login/')
 def recipe_search(request):
     form = RecipeSearchForm(request.GET)
-    recipes = Recipe.objects.all()  # Start with all recipes
+    recipes = Recipe.objects.order_by("pk")  # Start with all recipes
 
     # Only filter the recipes if the form has valid data
     if form.is_valid():
         title = form.cleaned_data.get('title')
         dietary_preferences = form.cleaned_data.get('dietary_preferences')
         dish_type = form.cleaned_data.get('dish_type')
+        if form.cleaned_data.get("favorites_only"):
+            recipes = recipes.filter(user_favorites__user=request.user)
 
         # Filter recipes based on the available criteria
         if title:
@@ -184,6 +178,7 @@ def recipe_search(request):
             title=title,
             dietary_preferences=dietary_preferences,
             dish_type=dish_type,
+            favorited_by_user=form.cleaned_data.get("favorites_only", False),
         )
 
     return render(request, 'recipes/recipe_search.html', {'form': form, 'recipes': recipes})
@@ -192,6 +187,7 @@ def recipe_search(request):
 
 
 @login_required(login_url='/api/login/')
+@require_POST
 def like_recipe(request, recipe_id):
     """Handle the action of liking a recipe."""
     recipe = get_object_or_404(Recipe, id=recipe_id)
@@ -211,6 +207,7 @@ def like_recipe(request, recipe_id):
     return redirect('recipes:recipe_detail', recipe_id=recipe.id)
 
 @login_required(login_url='/api/login/')
+@require_POST
 def dislike_recipe(request, recipe_id):
     """Handle the action of disliking a recipe."""
     recipe = get_object_or_404(Recipe, id=recipe_id)
@@ -238,11 +235,10 @@ def saved_recipes(request):
             
             user_profile = UserProfile.objects.get(user=request.user)
             saved_recipes = user_profile.liked_recipes.all()  # Get the recipes liked by the user
-            print(saved_recipes)
             return render(request, 'recipes/saved_recipes.html', {'saved_recipes': saved_recipes})
 
         except UserProfile.DoesNotExist:
-            return redirect('profiles:create_profile')  # Redirect if UserProfile does not exist
+            return redirect('profiles:profile_view')  # Redirect if UserProfile does not exist
     else:
         return redirect('login')  # Redirect to login 
     

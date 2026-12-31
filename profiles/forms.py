@@ -46,7 +46,7 @@ class UserProfileForm(forms.ModelForm):
 
     # Update the fitness_goals field to use choices defined in the model
     fitness_goals = forms.ChoiceField(
-        choices=UserProfile.FITNESS_GOALS,
+        choices=[("", "Choose a goal (optional)"), *UserProfile.FITNESS_GOALS],
         widget=forms.Select(attrs={
             'class': 'form-control',
         }),
@@ -54,7 +54,10 @@ class UserProfileForm(forms.ModelForm):
     )
 
     # Calorie target field
-    calorie_target = forms.IntegerField(
+    height = forms.FloatField(min_value=0.1, required=False)
+    weight = forms.FloatField(min_value=0.1, required=False)
+
+    calorie_target = forms.IntegerField(min_value=0,
         widget=forms.NumberInput(attrs={
             'class': 'form-control',
             'placeholder': 'Enter your daily calorie target',
